@@ -1,6 +1,7 @@
 package hei.school;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -111,14 +112,10 @@ public class SubmissionController {
         result.put("submittedAt", submittedAt);
         result.put("late", deadline != null && submittedAt.toLocalDate().isAfter(deadline));
         if (row.get("raw_points") != null) {
-            double raw = ((BigDecimal) row.get("raw_points")).doubleValue();
-            double max = ((BigDecimal) row.get("max_points")).doubleValue();
+            BigDecimal raw = (BigDecimal) row.get("raw_points");
+            BigDecimal max = (BigDecimal) row.get("max_points");
             result.put("rawPoints", raw);
-            long minutesLate = deadline == null ? 0
-                    : java.time.Duration.between(deadline.plusDays(1).atStartOfDay(), submittedAt).toMinutes();
-            long daysLate = minutesLate <= 0 ? 0 : (minutesLate + 1439) / 1440;
-            double penalty = Math.min(daysLate * 0.10, 0.50);
-            result.put("grade", Math.round(raw / max * 20 * (1 - penalty) * 10) / 10.0);
+            result.put("grade", GradeReport.penalizedGrade(raw, max, submittedAt, deadline));
             result.put("feedback", row.get("feedback"));
         }
         return ResponseEntity.ok(result);
@@ -129,7 +126,12 @@ public class SubmissionController {
         if (body.get("points") == null) {
             return ResponseEntity.badRequest().body(Map.of("error", "points est obligatoire"));
         }
-        double points = ((Number) body.get("points")).doubleValue();
+        BigDecimal points;
+        try {
+            points = new BigDecimal(String.valueOf(body.get("points")));
+        } catch (NumberFormatException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", "points doit être un nombre"));
+        }
         String feedback = (String) body.get("feedback");
 
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(
@@ -141,24 +143,23 @@ public class SubmissionController {
             return ResponseEntity.status(404).body(Map.of("error", "Soumission introuvable"));
         }
         Map<String, Object> row = rows.get(0);
-        double max = ((BigDecimal) row.get("max_points")).doubleValue();
-        if (points < 0 || points > max) {
+        BigDecimal max = (BigDecimal) row.get("max_points");
+        if (points.signum() < 0 || points.compareTo(max) > 0) {
             return ResponseEntity.badRequest().body(Map.of("error", "Les points doivent être entre 0 et " + max));
         }
 
+        // arrondi à l'échelle réellement stockée (raw_points NUMERIC(5,2)) ; on stocke ET on calcule sur cette valeur
+        BigDecimal stored = points.setScale(2, RoundingMode.HALF_UP);
+
         jdbcTemplate.update("UPDATE submission SET raw_points = ?, feedback = ?, graded_at = now() WHERE id = ?",
-                points, feedback, id);
+                stored, feedback, id);
 
         LocalDate deadline = row.get("deadline") == null ? null : ((java.sql.Date) row.get("deadline")).toLocalDate();
         LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
         boolean late = deadline != null && submittedAt.toLocalDate().isAfter(deadline);
 
-        // grade out of 20, minus 10% per started day of delay (max 50%)
-        long minutesLate = deadline == null ? 0
-                : java.time.Duration.between(deadline.plusDays(1).atStartOfDay(), submittedAt).toMinutes();
-        long daysLate = minutesLate <= 0 ? 0 : (minutesLate + 1439) / 1440;
-        double penalty = Math.min(daysLate * 0.10, 0.50);
-        double grade = Math.round(points / max * 20 * (1 - penalty) * 10) / 10.0;
+        // note sur 20, pénalité 10 %/jour, arrondi 0,1, jamais négative ; calcul partagé unique
+        BigDecimal grade = GradeReport.penalizedGrade(stored, max, submittedAt, deadline);
 
         // notify the student by email
         String fullName = (String) row.get("full_name");
@@ -184,7 +185,7 @@ public class SubmissionController {
 
         Map<String, Object> result = new HashMap<>();
         result.put("id", id);
-        result.put("rawPoints", points);
+        result.put("rawPoints", stored);
         result.put("maxPoints", max);
         result.put("grade", grade);
         result.put("late", late);
