@@ -4,6 +4,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.sql.Date;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -23,6 +24,21 @@ public class GradeReport {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    public static BigDecimal penalizedGrade(BigDecimal raw, BigDecimal max, LocalDateTime submittedAt, LocalDate deadline) {
+        // pas d'échéance (deadline == null) → aucune pénalité, comme l'original
+        Duration delay = deadline == null ? null : Duration.between(deadline.plusDays(1).atStartOfDay(), submittedAt);
+        long days = 0;
+        if (delay != null && !delay.isNegative() && !delay.isZero()) {
+            long daySeconds = 24L * 60 * 60;
+            long seconds = delay.getSeconds() + (delay.getNano() > 0 ? 1 : 0);
+            days = (seconds + daySeconds - 1) / daySeconds;
+        }
+        BigDecimal penalty = new BigDecimal("0.10").multiply(BigDecimal.valueOf(days)).min(new BigDecimal("0.50"));
+        BigDecimal grade = raw.multiply(new BigDecimal("20")).multiply(BigDecimal.ONE.subtract(penalty))
+                .divide(max, 1, RoundingMode.HALF_UP);
+        return grade.max(new BigDecimal("0.0"));
+    }
 
     public Map<String, Object> build(long studentId) {
         List<Map<String, Object>> students = jdbcTemplate.queryForList("SELECT * FROM student WHERE id = ?", studentId);
@@ -71,12 +87,7 @@ public class GradeReport {
                 } else {
                     BigDecimal raw = (BigDecimal) row.get("raw_points");
                     BigDecimal max = (BigDecimal) row.get("max_points");
-                    long minutesLate = deadline == null ? 0
-                            : java.time.Duration.between(deadline.plusDays(1).atStartOfDay(), submittedAt).toMinutes();
-                    long daysLate = minutesLate <= 0 ? 0 : (minutesLate + 1439) / 1440;
-                    BigDecimal penalty = BigDecimal.valueOf(Math.min(daysLate, 5)).multiply(new BigDecimal("0.1"));
-                    BigDecimal grade = raw.multiply(new BigDecimal("20")).divide(max, 1, RoundingMode.HALF_UP)
-                            .multiply(BigDecimal.ONE.subtract(penalty)).setScale(1, RoundingMode.HALF_UP);
+                    BigDecimal grade = penalizedGrade(raw, max, submittedAt, deadline);
                     line.put("status", "CORRIGÉ");
                     line.put("grade", grade);
                     line.put("feedback", row.get("feedback"));
